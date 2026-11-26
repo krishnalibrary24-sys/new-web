@@ -158,6 +158,30 @@ export async function fetchPaymentApprovalRequests(branch?: string): Promise<Pay
   }
 
   parsed.sort((a, b) => new Date(b.submitted_at).getTime() - new Date(a.submitted_at).getTime());
+
+  // Keep approvals linked with live members: auto-clean orphaned requests whose student was deleted
+  if (parsed.length > 0) {
+    const memberIds = Array.from(new Set(parsed.map((r) => r.member_id).filter(Boolean)));
+    if (memberIds.length > 0) {
+      const { data: existingMembers, error: memErr } = await supabase
+        .from("members")
+        .select("id")
+        .in("id", memberIds);
+
+      if (!memErr && existingMembers) {
+        const validIdSet = new Set(existingMembers.map((m: any) => m.id));
+        const orphanedIds = parsed.filter((r) => !validIdSet.has(r.member_id)).map((r) => r.id);
+        if (orphanedIds.length > 0) {
+          await supabase.from("library_settings").delete().in("id", orphanedIds);
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("krishna-approvals-updated"));
+          }
+          return parsed.filter((r) => validIdSet.has(r.member_id));
+        }
+      }
+    }
+  }
+
   return parsed;
 }
 
@@ -616,4 +640,123 @@ export async function reopenRejectedPaymentRequest(
   );
 
   return updatedRequest;
+}
+
+/**
+ * Cascade-delete all payment approval records when one or more students are deleted.
+ */
+export async function deleteMemberApprovalRequests(memberIds: string | string[]): Promise<void> {
+  const idList = Array.isArray(memberIds) ? memberIds : [memberIds];
+  if (idList.length === 0) return;
+  const idSet = new Set(idList);
+
+  const { data } = await supabase
+    .from("library_settings")
+    .select("id, value")
+    .eq("description", SETTINGS_DESC);
+
+  if (!data || data.length === 0) return;
+
+  const keysToDelete: string[] = [];
+  for (const row of data) {
+    try {
+      const obj = JSON.parse(row.value) as PaymentApprovalRequest;
+      if (idSet.has(obj.member_id)) {
+        keysToDelete.push(row.id);
+      }
+    } catch {
+      // Ignore malformed rows
+    }
+  }
+
+  if (keysToDelete.length > 0) {
+    await supabase.from("library_settings").delete().in("id", keysToDelete);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("krishna-approvals-updated"));
+    }
+  }
+}
+
+/**
+ * Cascade-delete the matching payment approval record when a payment is deleted from Payments Ledger History.
+ */
+export async function deleteApprovalRequestForPayment(payment: {
+  member_id: string;
+  invoice_id?: string | null;
+  amount?: number;
+  paid_at?: string;
+}): Promise<void> {
+  if (!payment?.member_id) return;
+
+  const { data } = await supabase
+    .from("library_settings")
+    .select("id, value")
+    .eq("description", SETTINGS_DESC);
+
+  if (!data || data.length === 0) return;
+
+  const keysToDelete: string[] = [];
+  const payDateStr = payment.paid_at ? new Date(payment.paid_at).toISOString().split("T")[0] : "";
+
+  for (const row of data) {
+    try {
+      const obj = JSON.parse(row.value) as PaymentApprovalRequest;
+      if (obj.member_id !== payment.member_id) continue;
+
+      // Exact match by linked invoice_id
+      if (payment.invoice_id && obj.approved_invoice_id === payment.invoice_id) {
+        keysToDelete.push(row.id);
+        continue;
+      }
+
+      // Fallback match for payments without invoice_id (e.g. loss settlements) by amount & date
+      if (!payment.invoice_id && obj.approval_status === "approved") {
+        const reqDateStr = obj.paid_at ? new Date(obj.paid_at).toISOString().split("T")[0] : "";
+        if (Number(obj.amount) === Number(payment.amount) && (!payDateStr || reqDateStr === payDateStr)) {
+          keysToDelete.push(row.id);
+          break;
+        }
+      }
+    } catch {
+      // Ignore malformed rows
+    }
+  }
+
+  if (keysToDelete.length > 0) {
+    await supabase.from("library_settings").delete().in("id", keysToDelete);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("krishna-approvals-updated"));
+    }
+  }
+}
+
+/**
+ * Cascade-delete all payment approval records for a branch (used by Erase Database).
+ */
+export async function deleteBranchApprovalRequests(branch: string): Promise<void> {
+  const { data } = await supabase
+    .from("library_settings")
+    .select("id, value")
+    .eq("description", SETTINGS_DESC);
+
+  if (!data || data.length === 0) return;
+
+  const keysToDelete: string[] = [];
+  for (const row of data) {
+    try {
+      const obj = JSON.parse(row.value) as PaymentApprovalRequest;
+      if (obj.branch === branch) {
+        keysToDelete.push(row.id);
+      }
+    } catch {
+      // Ignore malformed rows
+    }
+  }
+
+  if (keysToDelete.length > 0) {
+    await supabase.from("library_settings").delete().in("id", keysToDelete);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("krishna-approvals-updated"));
+    }
+  }
 }

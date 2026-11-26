@@ -4,6 +4,7 @@ import { useBranch } from "@/components/branch-context";
 import { supabase } from "@/lib/supabase";
 import { useRouter } from 'next/navigation';
 import { logActivity } from "@/lib/activity";
+import { deleteMemberApprovalRequests, deleteBranchApprovalRequests } from "@/lib/payment-approvals";
 import { getMemberStatus } from "@/lib/utils";
 import { createPortal } from "react-dom";
 
@@ -176,6 +177,9 @@ export default function EraseDatabasePage() {
           .in("id", leftMemberIds);
         if (memErr) throw memErr;
 
+        // 4. Clean up linked payment approval requests
+        await deleteMemberApprovalRequests(leftMemberIds);
+
         // Log action to activity logs
         await logActivity(
           activeBranch,
@@ -202,6 +206,9 @@ export default function EraseDatabasePage() {
         // Erase members
         const { error: memErr } = await supabase.from("members").delete().eq("branch", activeBranch);
         if (memErr) throw memErr;
+
+        // Clean up linked payment approval requests for this branch
+        await deleteBranchApprovalRequests(activeBranch);
       }
 
       if (wipeType === "leads" || wipeType === "full") {

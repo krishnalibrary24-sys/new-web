@@ -8,7 +8,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { logActivity } from "@/lib/activity";
 import { getTemplate, parseTemplate, formatWhatsAppNumber } from "@/lib/whatsapp";
 import { getMemberStatus, formatDate, formatDatesInText, calculateSubscriptionExpiryDate, formatStaffLoginLabel } from "@/lib/utils";
-import { createPaymentApprovalRequest, isCurrentUserAdmin } from "@/lib/payment-approvals";
+import { createPaymentApprovalRequest, isCurrentUserAdmin, deleteApprovalRequestForPayment } from "@/lib/payment-approvals";
 
 function RecordPaymentInner() {
   const { activeBranch } = useBranch();
@@ -550,6 +550,7 @@ function RecordPaymentInner() {
       }
   
       await supabase.from('payments').delete().eq('id', payment.id);
+      await deleteApprovalRequestForPayment(payment);
       logActivity(activeBranch, "payment_deleted", `Deleted payment of ₹${payment.amount} for ${selectedMember?.full_name}.`);
       if (selectedMember) {
         fetchPaymentsHistory(selectedMember.id);

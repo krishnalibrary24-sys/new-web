@@ -8,7 +8,7 @@ import { logActivity } from "@/lib/activity";
 import { getLibrarySetting } from "@/lib/settings";
 import { getMemberStatus, checkAndReleaseSeats, formatDate, calculateSubscriptionExpiryDate, formatStaffLoginLabel } from "@/lib/utils";
 import { formatWhatsAppNumber } from "@/lib/whatsapp";
-import { createPaymentApprovalRequest, fetchMemberApprovalRequests, PaymentApprovalRequest, isCurrentUserAdmin } from "@/lib/payment-approvals";
+import { createPaymentApprovalRequest, fetchMemberApprovalRequests, PaymentApprovalRequest, isCurrentUserAdmin, deleteMemberApprovalRequests } from "@/lib/payment-approvals";
 
 export default function MembersPage() {
   const { activeBranch } = useBranch();
@@ -276,6 +276,7 @@ export default function MembersPage() {
     setIsActionLoading(true);
     const member = members.find(m => m.id === id);
     await supabase.from('members').delete().eq('id', id);
+    await deleteMemberApprovalRequests(id);
     if (member) {
       logActivity(activeBranch, "student_delete", `Permanently deleted member: ${member.full_name} (${member.permanent_id}${member.student_no ? ` [#${member.student_no}]` : ''})`);
     }
