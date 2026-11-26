@@ -8,6 +8,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { logActivity } from "@/lib/activity";
 import { getTemplate, parseTemplate, formatWhatsAppNumber } from "@/lib/whatsapp";
 import { getMemberStatus, formatDate, formatDatesInText, calculateSubscriptionExpiryDate, formatStaffLoginLabel } from "@/lib/utils";
+import { createPaymentApprovalRequest, isCurrentUserAdmin } from "@/lib/payment-approvals";
 
 function RecordPaymentInner() {
   const { activeBranch } = useBranch();
@@ -15,6 +16,11 @@ function RecordPaymentInner() {
   const searchParams = useSearchParams();
   const router = useRouter();
   const memberIdParam = searchParams.get('memberId');
+  const [isAdmin, setIsAdmin] = useState(false);
+
+  useEffect(() => {
+    setIsAdmin(isCurrentUserAdmin());
+  }, []);
 
   // WhatsApp Notification Confirmation Modal State
   const [whatsappModal, setWhatsappModal] = useState<{
@@ -373,86 +379,7 @@ function RecordPaymentInner() {
         }
       }
 
-      // 1. Create or Update Invoice
-      let invoiceIdToLink = null;
-      if (isDuesCollection) {
-        // Find oldest unpaid invoice for this member
-        const { data: unpaidInvs } = await supabase
-          .from('invoices')
-          .select('*')
-          .eq('member_id', selectedMember.id)
-          .neq('status', 'paid')
-          .order('created_at', { ascending: true })
-          .limit(1);
-
-        if (unpaidInvs && unpaidInvs.length > 0) {
-          const targetInv = unpaidInvs[0];
-          invoiceIdToLink = targetInv.id;
-          
-          const newPaidAmount = targetInv.paid_amount + amountVal;
-          const newDueAmount = Math.max(0, targetInv.total_amount - newPaidAmount);
-          const newStatus = newDueAmount === 0 ? 'paid' : 'partially_paid';
-
-          const { error: updInvErr } = await supabase
-            .from('invoices')
-            .update({
-              paid_amount: newPaidAmount,
-              due_amount: newDueAmount,
-              status: newStatus,
-              due_date: newDueAmount > 0 ? targetInv.due_date : null
-            })
-            .eq('id', targetInv.id);
-            
-          if (updInvErr) throw new Error("Failed to update invoice: " + updInvErr.message);
-        } else {
-          // Fallback legacy setup
-          const totalAmt = selectedMember.outstanding_dues || amountVal;
-          const dueAmt = Math.max(0, totalAmt - amountVal);
-          const { data: newInv, error: newInvErr } = await supabase
-            .from('invoices')
-            .insert([{
-              member_id: selectedMember.id,
-              total_amount: totalAmt,
-              paid_amount: amountVal,
-              due_amount: dueAmt,
-              status: dueAmt === 0 ? 'paid' : 'partially_paid',
-              due_date: selectedMember.payment_due_date || null
-            }])
-            .select()
-            .single();
-
-          if (newInvErr) throw new Error("Failed to create backup invoice: " + newInvErr.message);
-          if (newInv) {
-            invoiceIdToLink = newInv.id;
-          }
-        }
-      } else {
-        // Create new invoice for renewal / partial payment / pay later
-        const totalAmt = calculatedTotal;
-        const paidAmt = payLater ? 0 : amountVal;
-        const dueAmt = payLater ? totalAmt : (totalAmt - amountVal);
-        const statusVal = payLater ? 'unpaid' : (dueAmt === 0 ? 'paid' : 'partially_paid');
-
-        const { data: newInv, error: newInvErr } = await supabase
-          .from('invoices')
-          .insert([{
-            member_id: selectedMember.id,
-            total_amount: totalAmt,
-            paid_amount: paidAmt,
-            due_amount: dueAmt,
-            status: statusVal,
-            due_date: (payLater || dueAmt > 0) ? dueDate : null
-          }])
-          .select()
-          .single();
-
-        if (newInvErr) throw new Error("Invoice creation failed: " + newInvErr.message);
-        if (newInv) {
-          invoiceIdToLink = newInv.id;
-        }
-      }
-
-      // 2. Insert Payment Record (linked to invoice)
+      // Validate Split Payment before submitting for approval
       const cashPart = payLater ? 0 : (paymentMode === 'Cash' ? amountVal : (paymentMode === 'Split' ? (Number(cashAmount) || 0) : 0));
       const onlinePart = payLater ? 0 : ((paymentMode === 'Online' || paymentMode === 'UPI') ? amountVal : (paymentMode === 'Split' ? (Number(onlineAmount) || 0) : 0));
 
@@ -473,233 +400,41 @@ function RecordPaymentInner() {
       }
       finalNotes += ` [Logged by: ${operatorLabel}]`;
 
-      const paymentPayload: any = {
-        member_id: selectedMember.id,
-        invoice_id: invoiceIdToLink,
-        amount: amountVal,
+      // Submit payment to Admin Approval Queue (status & revenue remain unchanged until Admin approves)
+      await createPaymentApprovalRequest({
         branch: activeBranch,
+        member_id: selectedMember.id,
+        member_name: selectedMember.full_name,
+        member_permanent_id: selectedMember.permanent_id || "",
+        member_student_no: selectedMember.student_no || null,
+        member_mobile: selectedMember.mobile || "",
+        member_seat_no: selectedMember.seat_no || null,
+        source: "record_payment",
+        purpose,
+        amount: amountVal,
+        calculated_total: calculatedTotal,
         payment_mode: payLater ? "Cash" : paymentMode,
         cash_amount: cashPart,
         online_amount: onlinePart,
         paid_at: new Date(paidAtDate).toISOString(),
-        notes: finalNotes
-      };
+        notes: finalNotes,
+        joining_date: joiningDate,
+        expiry_date: finalNewEnd ? finalNewEnd.toISOString() : null,
+        duration_type: finalDurationType,
+        duration_str: durationStr,
+        base_price: basePriceVal,
+        discount: discountVal,
+        shift,
+        pay_later: payLater,
+        due_date: (payLater || (purpose === "dues" && amountVal < calculatedTotal)) ? dueDate : null,
+      });
 
-      let { error: paymentErr } = await supabase.from('payments').insert([paymentPayload]);
-
-      if (paymentErr) {
-        let needRetry = false;
-        if (paymentErr.message?.includes('payment_mode_check') || paymentErr.message?.includes('check constraint')) {
-          paymentPayload.payment_mode = 'Cash';
-          needRetry = true;
-        }
-        if (paymentErr.message?.includes('cash_amount') || paymentErr.message?.includes('schema cache') || paymentErr.message?.includes('column')) {
-          delete paymentPayload.cash_amount;
-          delete paymentPayload.online_amount;
-          needRetry = true;
-        }
-
-        if (needRetry) {
-          const fallbackRes = await supabase.from('payments').insert([paymentPayload]);
-          paymentErr = fallbackRes.error;
-
-          if (paymentErr && (paymentErr.message?.includes('cash_amount') || paymentErr.message?.includes('schema cache') || paymentErr.message?.includes('column'))) {
-            delete paymentPayload.cash_amount;
-            delete paymentPayload.online_amount;
-            const fallbackRes2 = await supabase.from('payments').insert([paymentPayload]);
-            paymentErr = fallbackRes2.error;
-          }
-        }
-      }
-
-      if (paymentErr) throw new Error(paymentErr.message);
-
-      // 2. Update Member Record
-      let memberUpdatePayload: any = {};
-      const remainingDues = isDuesCollection
-        ? Math.max(0, (selectedMember.outstanding_dues || 0) - amountVal)
-        : 0;
-
-      if (isDuesCollection) {
-        memberUpdatePayload = {
-          outstanding_dues: remainingDues,
-          pay_later: remainingDues > 0 ? selectedMember.pay_later : false,
-          payment_due_date: remainingDues > 0 ? selectedMember.payment_due_date : null,
-          left_with_dues: remainingDues > 0,
-          payment_status: remainingDues > 0 ? 'PENDING' : 'PAID',
-        };
-        if (remainingDues === 0) {
-          memberUpdatePayload.loss_amount = 0;
-          memberUpdatePayload.left_at = null;
-          memberUpdatePayload.left_reason = null;
-          memberUpdatePayload.is_active = true;
-          memberUpdatePayload.status = 'ACTIVE';
-        }
-        // Activate member if they were INACTIVE waiting for initial payment setup
-        if (selectedMember.status === 'INACTIVE') {
-          memberUpdatePayload.is_active = true;
-          memberUpdatePayload.status = 'ACTIVE';
-        }
-      } else {
-        const hasDues = payLater || (amountVal < calculatedTotal);
-        memberUpdatePayload = {
-          plan_amount: renewDurationType === "Days" ? (basePriceVal * 30) : basePriceVal, // Update plan configuration
-          pay_later: payLater,
-          payment_due_date: hasDues ? dueDate : null,
-          left_with_dues: hasDues,
-          loss_amount: 0,
-          left_at: null,
-          left_reason: null,
-          joining_date: (selectedMember.status === 'LEFT' || selectedMember.left_at) ? joiningDate : (selectedMember.joining_date || joiningDate),
-          discount: discountVal,
-          shift: shift,
-          subscription_end_date: finalNewEnd!.toISOString(),
-          is_active: true,
-          status: 'ACTIVE',
-          payment_status: hasDues ? 'PENDING' : 'PAID',
-          outstanding_dues: hasDues ? (payLater ? calculatedTotal : (calculatedTotal - amountVal)) : 0
-        };
-      }
-
-      const { error: memberErr } = await supabase
-        .from('members')
-        .update(memberUpdatePayload)
-        .eq('id', selectedMember.id);
-
-      if (memberErr) throw new Error(memberErr.message);
-
-      // 3. Log Activity
-      const studentRef = `${selectedMember.permanent_id}${selectedMember.student_no ? ` [#${selectedMember.student_no}]` : ''}`;
-      const logDetails = isDuesCollection
-        ? `Recorded dues payment of ₹${amountVal} for ${selectedMember.full_name} (${studentRef}). Remaining dues: ₹${remainingDues}.`
-        : (purpose === "renewal"
-          ? `Recorded full payment of ₹${amountVal} for ${selectedMember.full_name} (${studentRef}). Expiry: ${formatDate(finalNewEnd!)}.`
-          : (payLater
-            ? `Deferred payment (Pay Later) set up for ${selectedMember.full_name} (${studentRef}). Due: ${formatDate(dueDate)}, Expiry: ${formatDate(finalNewEnd!)}.`
-            : `Recorded partial payment of ₹${amountVal} (Dues: ₹${calculatedTotal - amountVal}) for ${selectedMember.full_name} (${studentRef}). Due: ${formatDate(dueDate)}, Expiry: ${formatDate(finalNewEnd!)}.`
-          )
-        );
-
-      logActivity(activeBranch, "payment_recorded", logDetails);
-
-      setSuccessMsg(isDuesCollection
-        ? "Dues payment recorded successfully!"
-        : (purpose === "renewal"
-          ? "Payment recorded & membership activated successfully!"
-          : "Subscription & Dues setup recorded successfully!"
-        )
+      setSuccessMsg(
+        "Payment submitted for Admin Approval! Student status & payment totals will update once approved by Admin."
       );
       setAmount("");
       setNotes("");
       setDiscount("");
-
-      // Refresh local list and selected member
-      await fetchAllMembers();
-
-      const { data: refreshedMember } = await supabase
-        .from('members')
-        .select('*')
-        .eq('id', selectedMember.id)
-        .single();
-
-      if (refreshedMember) {
-        setSelectedMember(refreshedMember);
-      }
-      fetchPaymentsHistory(selectedMember.id);
-
-      // 4. Fetch updated invoice details to build WhatsApp notification
-      let targetInvoice: any = null;
-      if (invoiceIdToLink) {
-        const { data: invData } = await supabase
-          .from('invoices')
-          .select('*')
-          .eq('id', invoiceIdToLink)
-          .maybeSingle();
-        targetInvoice = invData;
-      }
-
-      // Redirect or show WhatsApp confirmation modal
-      if (refreshedMember) {
-        const isNewAdmission = !!memberIdParam;
-        const isReserved = refreshedMember.permanent_id && !refreshedMember.permanent_id.includes('U');
-
-        if (targetInvoice) {
-          const mobileClean = formatWhatsAppNumber(refreshedMember.mobile);
-          const branchLabel = refreshedMember.branch === 'namnakala' ? 'Namnakala' : 'Bengali Chowk';
-          const seatText = refreshedMember.seat_no || 'Unreserved (No seat allotted)';
-          const expiryDate = refreshedMember.subscription_end_date ? formatDate(refreshedMember.subscription_end_date) : 'N/A';
-          const statusText = targetInvoice.status === 'paid' ? '✅ FULLY PAID' : targetInvoice.status === 'partially_paid' ? '⚠️ PARTIALLY PAID (Dues Pending)' : '❌ UNPAID';
-          
-          let dueDateLine = "";
-          if (targetInvoice.due_amount > 0 && targetInvoice.due_date) {
-            dueDateLine = `📅 *Payment Due Date:* ${formatDate(targetInvoice.due_date)}\n`;
-          }
-
-          // Count payments to detect if it is a new admission (first payment ever) or a renewal
-          const { count: paymentCount } = await supabase
-            .from('payments')
-            .select('*', { count: 'exact', head: true })
-            .eq('member_id', refreshedMember.id);
-          
-          const isFirstPayment = (paymentCount || 0) <= 1;
-
-          let templateStr = "";
-          const templateVars: Record<string, string> = {
-            name: refreshedMember.full_name || '',
-            branch: branchLabel,
-            seat: seatText,
-            shift: refreshedMember.shift || '',
-            expiry: expiryDate,
-            total_amount: String(targetInvoice.total_amount ?? 0),
-            paid_amount: isDuesCollection ? String(amountVal) : String(targetInvoice.paid_amount ?? 0),
-            due_amount: String(targetInvoice.due_amount ?? 0),
-            remaining_dues: String(remainingDues ?? 0),
-            due_date_line: dueDateLine || '',
-            status: statusText || '',
-            invoice_link: targetInvoice.id ? `${window.location.origin}/invoice?id=${targetInvoice.id}` : 'Link Unavailable'
-          };
-          console.log('[DEBUG] Template Vars:', templateVars);
-
-          if (isDuesCollection) {
-            templateStr = await getTemplate('dues_receipt_msg');
-          } else if (isFirstPayment) {
-            templateStr = await getTemplate('welcome_msg');
-          } else {
-            templateStr = await getTemplate('renew_msg');
-          }
-          
-          const consolidatedMsg = parseTemplate(templateStr, templateVars);
-
-          // Determine where to go after modal
-          const redirectAfter = (isNewAdmission && isReserved) ? '/dashboard/seating' : (isNewAdmission ? '/dashboard/members' : null);
-
-          setWhatsappModal({
-            show: true,
-            phone: mobileClean,
-            message: consolidatedMsg,
-            onConfirm: () => {
-              window.open(`https://wa.me/${mobileClean}?text=${encodeURIComponent(consolidatedMsg)}`, '_blank');
-              setWhatsappModal(null);
-              if (redirectAfter) {
-                router.push(redirectAfter);
-              }
-            },
-            onCancel: () => {
-              setWhatsappModal(null);
-              if (redirectAfter) {
-                router.push(redirectAfter);
-              }
-            }
-          });
-        } else {
-          // No invoice — fallback redirect for reserved new admissions
-          if (isNewAdmission && isReserved) {
-            setTimeout(() => {
-              router.push('/dashboard/seating');
-            }, 1000);
-          }
-        }
-      }
 
     } catch (err: any) {
       setErrorMsg(err.message || "Failed to record payment.");
@@ -739,6 +474,10 @@ function RecordPaymentInner() {
   });
 
   const handleDeletePayment = async (payment: any) => {
+    if (!isCurrentUserAdmin()) {
+      alert("Only Admin can delete payment records.");
+      return;
+    }
     if (!confirm(`Are you sure you want to permanently delete this payment of ₹${payment.amount}?\n\nThis will remove the transaction, adjust the student's dues back, and void the linked invoice if applicable.`)) return;
     
     try {
@@ -1495,19 +1234,19 @@ function RecordPaymentInner() {
                         <th>Amount</th>
                         <th>Mode</th>
                         <th>Transaction details / Notes</th>
-                        <th className="text-right">Actions</th>
+                        {isAdmin && <th className="text-right">Actions</th>}
                       </tr>
                     </thead>
                     <tbody>
                       {historyLoading ? (
                         <tr>
-                          <td colSpan={4} className="text-center py-4">
+                          <td colSpan={isAdmin ? 5 : 4} className="text-center py-4">
                             <span className="material-symbols-outlined animate-spin text-primary">progress_activity</span>
                           </td>
                         </tr>
                       ) : paymentsHistory.length === 0 ? (
                         <tr>
-                          <td colSpan={4} className="text-center py-4 text-on-surface-variant italic">
+                          <td colSpan={isAdmin ? 5 : 4} className="text-center py-4 text-on-surface-variant italic">
                             No transaction history found for this student.
                           </td>
                         </tr>
@@ -1544,15 +1283,17 @@ function RecordPaymentInner() {
                               <td className="max-w-xs truncate text-on-surface-variant" title={formatDatesInText(p.notes || "")}>
                                 {p.notes ? formatDatesInText(p.notes) : "—"}
                               </td>
-                              <td className="text-right">
-                                <button 
-                                  onClick={() => handleDeletePayment(p)}
-                                  className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-500/10 rounded-lg transition-colors group"
-                                  title="Delete Payment"
-                                >
-                                  <span className="material-symbols-outlined text-[16px]">delete</span>
-                                </button>
-                              </td>
+                              {isAdmin && (
+                                <td className="text-right">
+                                  <button 
+                                    onClick={() => handleDeletePayment(p)}
+                                    className="p-1.5 text-slate-400 hover:text-red-500 hover:bg-red-500/10 rounded-lg transition-colors group"
+                                    title="Delete Payment"
+                                  >
+                                    <span className="material-symbols-outlined text-[16px]">delete</span>
+                                  </button>
+                                </td>
+                              )}
                             </tr>
                           ));
                         })()

@@ -5,6 +5,7 @@ import { useBranch } from "@/components/branch-context";
 import { supabase } from "@/lib/supabase";
 import { formatDate } from "@/lib/utils";
 import { logActivity } from "@/lib/activity";
+import { createPaymentApprovalRequest } from "@/lib/payment-approvals";
 
 export default function LossPaymentPage() {
   const { activeBranch } = useBranch();
@@ -71,63 +72,33 @@ export default function LossPaymentPage() {
 
     setIsSettling(true);
     try {
-      // 1. Insert into payments table
-      const { error: payErr } = await supabase
-        .from('payments')
-        .insert([{
-          member_id: settleMember.id,
-          invoice_id: null,
-          amount: paidAmt,
-          branch: settleMember.branch || activeBranch,
-          payment_mode: settlePaymentMode,
-          paid_at: new Date(settleDate).toISOString(),
-          notes: settleNotes || `Loss Payment Clearance for ${settleMember.full_name}`
-        }]);
+      await createPaymentApprovalRequest({
+        branch: settleMember.branch || activeBranch,
+        member_id: settleMember.id,
+        member_name: settleMember.full_name,
+        member_permanent_id: settleMember.permanent_id || "",
+        member_student_no: settleMember.student_no || null,
+        member_mobile: settleMember.mobile || "",
+        member_seat_no: settleMember.seat_no || null,
+        source: "loss_settlement",
+        purpose: "loss_settlement",
+        amount: paidAmt,
+        calculated_total: settleMember.loss_amount || paidAmt,
+        payment_mode: settlePaymentMode,
+        cash_amount: settlePaymentMode === "Cash" ? paidAmt : 0,
+        online_amount: settlePaymentMode !== "Cash" ? paidAmt : 0,
+        paid_at: new Date(settleDate).toISOString(),
+        notes: settleNotes || `Loss Payment Clearance for ${settleMember.full_name}`,
+        reactivate_member: settleReactivate,
+      });
 
-      if (payErr) throw payErr;
-
-      // 2. Calculate remaining loss and update member
-      const remainingLoss = Math.max(0, (settleMember.loss_amount || 0) - paidAmt);
-      const memberPayload: any = {
-        loss_amount: remainingLoss,
-        left_with_dues: remainingLoss > 0,
-        payment_status: remainingLoss > 0 ? 'LOSS' : 'PAID',
-        updated_at: new Date().toISOString()
-      };
-
-      if (settleReactivate) {
-        memberPayload.is_active = true;
-        memberPayload.status = 'ACTIVE';
-        memberPayload.seat_no = null;
-        memberPayload.previous_seat_no = null;
-        memberPayload.left_at = null;
-        memberPayload.left_reason = null;
-        memberPayload.left_with_dues = false;
-        memberPayload.loss_amount = 0;
-      }
-
-      const { error: memberErr } = await supabase
-        .from('members')
-        .update(memberPayload)
-        .eq('id', settleMember.id);
-
-      if (memberErr) throw memberErr;
-
-      // 3. Log Activity
-      await logActivity(
-        activeBranch,
-        "payment_recorded",
-        `Recorded Loss Payment clearance of ₹${paidAmt} (${settlePaymentMode}) for left member ${settleMember.full_name} (${settleMember.permanent_id}). Remaining Loss: ₹${remainingLoss}${settleReactivate ? ' (Student Reactivated)' : ''}`
-      );
-
-      alert(`Success! Loss payment of ₹${paidAmt.toLocaleString('en-IN')} recorded for ${settleMember.full_name}.`);
+      alert(`Submitted! Loss payment of ₹${paidAmt.toLocaleString('en-IN')} for ${settleMember.full_name} has been sent for Admin Approval. Status will update once approved.`);
 
       setSettleMember(null);
       setSelectedMember(null);
-      fetchLeftMembers();
     } catch (err: any) {
-      console.error("Failed to settle loss payment:", err);
-      alert("Error recording payment: " + (err.message || err));
+      console.error("Failed to submit loss payment for approval:", err);
+      alert("Error submitting payment: " + (err.message || err));
     } finally {
       setIsSettling(false);
     }

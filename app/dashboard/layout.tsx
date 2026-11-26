@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { BranchProvider, useBranch } from "@/components/branch-context";
 import { supabase } from "@/lib/supabase";
 import { logActivity } from "@/lib/activity";
+import { getPendingApprovalsCount } from "@/lib/payment-approvals";
 
 function DashboardInner({ children, role }: { children: React.ReactNode, role: string }) {
   const pathname = usePathname();
@@ -14,6 +15,7 @@ function DashboardInner({ children, role }: { children: React.ReactNode, role: s
   const { activeBranch, setActiveBranch } = useBranch();
   const [duesCount, setDuesCount] = useState<number>(0);
   const [enquiriesCount, setEnquiriesCount] = useState<number>(0);
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState<number>(0);
 
   useEffect(() => {
     const fetchDuesCount = async () => {
@@ -81,12 +83,29 @@ function DashboardInner({ children, role }: { children: React.ReactNode, role: s
       const { count } = await supabase.from('leads').select('*', { count: 'exact', head: true }).eq('branch', activeBranch);
       setEnquiriesCount(count || 0);
     };
+
+    const fetchPendingApprovals = async () => {
+      if (!isAdmin) return;
+      const count = await getPendingApprovalsCount(activeBranch);
+      setPendingApprovalsCount(count);
+    };
     
     if (activeBranch) {
       fetchDuesCount();
       fetchEnquiriesCount();
+      fetchPendingApprovals();
     }
-  }, [activeBranch]);
+
+    const handleApprovalsUpdated = () => {
+      if (activeBranch && isAdmin) {
+        fetchPendingApprovals();
+      }
+    };
+    window.addEventListener("krishna-approvals-updated", handleApprovalsUpdated);
+    return () => {
+      window.removeEventListener("krishna-approvals-updated", handleApprovalsUpdated);
+    };
+  }, [activeBranch, isAdmin]);
 
   // Prevent numeric inputs from changing value on mouse wheel scroll
   useEffect(() => {
@@ -113,6 +132,7 @@ function DashboardInner({ children, role }: { children: React.ReactNode, role: s
     { name: "Enquiries", icon: "contact_mail", path: "/dashboard/enquiries" },
     { name: "Expenses", icon: "trending_up", path: "/dashboard/expenses" },
     ...(isAdmin ? [
+      { name: "Payment Approvals", icon: "fact_check", path: "/dashboard/payment-approvals" },
       { name: "Activities", icon: "history", path: "/dashboard/activities" },
       { name: "Loss Payments", icon: "money_off", path: "/dashboard/loss-payment" },
       { name: "Erase Database", icon: "delete_sweep", path: "/dashboard/erase-database" },
@@ -206,6 +226,7 @@ function DashboardInner({ children, role }: { children: React.ReactNode, role: s
             const isActive = pathname === link.path;
             const isDues = link.name === "Dues";
             const isEnquiries = link.name === "Enquiries";
+            const isApprovals = link.name === "Payment Approvals";
             return (
               <Link 
                 key={link.path} 
@@ -223,6 +244,11 @@ function DashboardInner({ children, role }: { children: React.ReactNode, role: s
                 {isEnquiries && enquiriesCount > 0 && (
                   <span className="bg-red-500 text-white text-[10px] font-extrabold px-1.5 py-0.5 min-w-[18px] text-center rounded-full ml-auto shadow-[0_2px_4px_rgba(239,68,68,0.25)]">
                     {enquiriesCount > 9 ? "9+" : enquiriesCount}
+                  </span>
+                )}
+                {isApprovals && pendingApprovalsCount > 0 && (
+                  <span className="bg-amber-500 text-white text-[10px] font-extrabold px-1.5 py-0.5 min-w-[18px] text-center rounded-full ml-auto shadow-[0_2px_4px_rgba(245,158,11,0.35)]">
+                    {pendingApprovalsCount > 9 ? "9+" : pendingApprovalsCount}
                   </span>
                 )}
               </Link>
@@ -299,6 +325,7 @@ function DashboardInner({ children, role }: { children: React.ReactNode, role: s
           const isActive = pathname === link.path;
           const isDues = link.name === "Dues";
           const isEnquiries = link.name === "Enquiries";
+          const isApprovals = link.name === "Payment Approvals";
           
           return (
             <Link 
@@ -323,6 +350,11 @@ function DashboardInner({ children, role }: { children: React.ReactNode, role: s
               {isEnquiries && enquiriesCount > 0 && (
                 <span className="absolute top-1 right-2 bg-red-500 text-white text-[8px] font-extrabold px-1 min-w-[14px] text-center rounded-full shadow-sm border border-white">
                   {enquiriesCount > 9 ? "9+" : enquiriesCount}
+                </span>
+              )}
+              {isApprovals && pendingApprovalsCount > 0 && (
+                <span className="absolute top-1 right-2 bg-amber-500 text-white text-[8px] font-extrabold px-1 min-w-[14px] text-center rounded-full shadow-sm border border-white">
+                  {pendingApprovalsCount > 9 ? "9+" : pendingApprovalsCount}
                 </span>
               )}
             </Link>

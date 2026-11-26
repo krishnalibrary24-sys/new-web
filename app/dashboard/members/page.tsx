@@ -8,6 +8,7 @@ import { logActivity } from "@/lib/activity";
 import { getLibrarySetting } from "@/lib/settings";
 import { getMemberStatus, checkAndReleaseSeats, formatDate, calculateSubscriptionExpiryDate, formatStaffLoginLabel } from "@/lib/utils";
 import { formatWhatsAppNumber } from "@/lib/whatsapp";
+import { createPaymentApprovalRequest, fetchMemberApprovalRequests, PaymentApprovalRequest, isCurrentUserAdmin } from "@/lib/payment-approvals";
 
 export default function MembersPage() {
   const { activeBranch } = useBranch();
@@ -79,6 +80,7 @@ export default function MembersPage() {
   const [editTargetingExam, setEditTargetingExam] = useState("");
 
   const [memberPayments, setMemberPayments] = useState<any[]>([]);
+  const [memberApprovals, setMemberApprovals] = useState<PaymentApprovalRequest[]>([]);
 
   const fetchMembers = useCallback(async () => {
     setLoading(true);
@@ -147,8 +149,12 @@ export default function MembersPage() {
         if (data) setMemberPayments(data);
         else setMemberPayments([]);
       });
+      fetchMemberApprovalRequests(selectedMember.id).then((reqs) => {
+        setMemberApprovals(reqs);
+      });
     } else {
       setMemberPayments([]);
+      setMemberApprovals([]);
     }
   }, [selectedMember]);
 
@@ -262,6 +268,10 @@ export default function MembersPage() {
   const leftCount = members.filter(m => getMemberStatus(m).type === 'left').length;
 
   const handleDelete = async (id: string) => {
+    if (!isCurrentUserAdmin()) {
+      alert("Only Admin can delete student records.");
+      return;
+    }
     if (!confirm("Are you sure you want to permanently delete this member? This cannot be undone.")) return;
     setIsActionLoading(true);
     const member = members.find(m => m.id === id);
@@ -305,82 +315,48 @@ export default function MembersPage() {
       newEnd = calculateSubscriptionExpiryDate(baseDate, months);
     }
 
-    const wasLeft = member.status === 'LEFT' || !!member.left_at;
-    let seatToAllot = wasLeft ? null : (member.seat_no || null);
-    let prevSeatVal = null;
-    
-    const updatedData = { 
-      subscription_end_date: newEnd.toISOString(), 
-      plan_amount: renewPrice, 
-      is_active: true,
-      pay_later: false,
-      payment_due_date: null,
-      left_with_dues: false,
-      loss_amount: 0,
-      left_at: null,
-      left_reason: null,
-      seat_no: seatToAllot,
-      previous_seat_no: prevSeatVal,
-      joining_date: joiningDateStr,
-      discount: renewDiscount,
-      status: 'ACTIVE',
-      payment_status: 'PAID',
-      outstanding_dues: 0
-    };
-
-    await supabase.from('members').update(updatedData).eq('id', member.id);
-
-    // Create Invoice for the renewal
-    const { data: newInv } = await supabase
-      .from('invoices')
-      .insert([{
-        member_id: member.id,
-        total_amount: totalPayable,
-        paid_amount: totalPayable,
-        due_amount: 0,
-        status: 'paid',
-        due_date: null
-      }])
-      .select()
-      .single();
-
     const currentRole = typeof window !== 'undefined' ? localStorage.getItem("krishna_role") || "staff" : "staff";
     const currentStaffId = typeof window !== 'undefined' ? localStorage.getItem("krishna_staff_id") || currentRole : currentRole;
     const operatorLabel = formatStaffLoginLabel(currentStaffId, currentRole, activeBranch);
 
-    await supabase.from('payments').insert([{
-      member_id: member.id,
-      invoice_id: newInv ? newInv.id : null,
-      amount: totalPayable,
-      branch: member.branch,
-      payment_mode: renewPaymentMode,
-      notes: `Subscription Renewal — Joining: ${formatDate(joiningDateStr)}, Expiry: ${formatDate(newEnd)}. Duration: ${durationStr}. Base Price: ₹${renewPrice}/${isDays ? "day" : "mo"}, Discount: ₹${renewDiscount} [Logged by: ${operatorLabel}]`
-    }]);
+    try {
+      await createPaymentApprovalRequest({
+        branch: member.branch || activeBranch,
+        member_id: member.id,
+        member_name: member.full_name,
+        member_permanent_id: member.permanent_id || "",
+        member_student_no: member.student_no || null,
+        member_mobile: member.mobile || "",
+        member_seat_no: member.seat_no || null,
+        source: "inline_renew",
+        purpose: "renewal",
+        amount: totalPayable,
+        calculated_total: totalPayable,
+        payment_mode: renewPaymentMode,
+        cash_amount: renewPaymentMode === "Cash" ? totalPayable : 0,
+        online_amount: renewPaymentMode !== "Cash" ? totalPayable : 0,
+        paid_at: new Date().toISOString(),
+        notes: `Subscription Renewal — Joining: ${formatDate(joiningDateStr)}, Expiry: ${formatDate(newEnd)}. Duration: ${durationStr}. Base Price: ₹${renewPrice}/${isDays ? "day" : "mo"}, Discount: ₹${renewDiscount} [Logged by: ${operatorLabel}]`,
+        joining_date: joiningDateStr,
+        expiry_date: newEnd.toISOString(),
+        duration_type: renewDurationType,
+        duration_str: durationStr,
+        base_price: renewPrice,
+        discount: renewDiscount,
+        shift: member.shift,
+        pay_later: false,
+        due_date: null,
+      });
 
-    logActivity(activeBranch, "student_renew", `Renewed subscription for ${member.full_name} (${member.permanent_id}${member.student_no ? ` [#${member.student_no}]` : ''}) by ${durationStr}`);
-
-    setMembers(prev => prev.map(m => m.id === member.id ? { ...m, ...updatedData } : m));
-    setSelectedMember({ ...member, ...updatedData });
-    setIsRenewingInline(false);
-    setIsActionLoading(false);
-    
-    window.open(`/invoice?id=${newInv ? newInv.id : member.id}`, '_blank');
-
-    const mobile = formatWhatsAppNumber(member.mobile);
-    const welcomeTemplate = await getLibrarySetting(
-      "welcome_msg",
-      "Dear {name},\n\nWelcome to Krishna Library! Your admission is confirmed.\nBranch: {branch}\nSeat No: {seat}\nShift: {shift}\nValid Till: {expiry}\n\nHappy Learning!\nKrishna Library"
-    );
-    
-    const branchLabel = member.branch === 'namnakala' ? 'Namnakala' : 'Bengali Chowk';
-    const msg = welcomeTemplate
-      .replace(/{name}/g, member.full_name)
-      .replace(/{branch}/g, branchLabel)
-      .replace(/{seat}/g, member.seat_no || 'Unassigned')
-      .replace(/{shift}/g, member.shift)
-      .replace(/{expiry}/g, formatDate(newEnd));
-
-    window.open(`https://wa.me/${mobile}?text=${encodeURIComponent(msg)}`, '_blank');
+      const updatedReqs = await fetchMemberApprovalRequests(member.id);
+      setMemberApprovals(updatedReqs);
+      setIsRenewingInline(false);
+      alert(`Renewal payment of ₹${totalPayable.toLocaleString('en-IN')} submitted for Admin Approval! Subscription will renew once approved by Admin.`);
+    } catch (err: any) {
+      alert("Failed to submit renewal for approval: " + (err.message || err));
+    } finally {
+      setIsActionLoading(false);
+    }
   };
 
   const handleMarkLeft = async (member: any) => {
@@ -432,60 +408,32 @@ export default function MembersPage() {
     }
     setIsActionLoading(true);
     try {
-      const { error: payErr } = await supabase
-        .from('payments')
-        .insert([{
-          member_id: member.id,
-          amount: paidAmt,
-          branch: member.branch || activeBranch,
-          payment_mode: settleLossPaymentMode,
-          paid_at: new Date(settleLossDate).toISOString(),
-          notes: settleLossNotes || `Loss Payment Settlement — Cleared loss fee for ${member.full_name}`
-        }]);
+      await createPaymentApprovalRequest({
+        branch: member.branch || activeBranch,
+        member_id: member.id,
+        member_name: member.full_name,
+        member_permanent_id: member.permanent_id || "",
+        member_student_no: member.student_no || null,
+        member_mobile: member.mobile || "",
+        member_seat_no: member.seat_no || null,
+        source: "loss_settlement",
+        purpose: "loss_settlement",
+        amount: paidAmt,
+        calculated_total: member.loss_amount || paidAmt,
+        payment_mode: settleLossPaymentMode,
+        cash_amount: settleLossPaymentMode === "Cash" ? paidAmt : 0,
+        online_amount: settleLossPaymentMode !== "Cash" ? paidAmt : 0,
+        paid_at: new Date(settleLossDate).toISOString(),
+        notes: settleLossNotes || `Loss Payment Settlement — Cleared loss fee for ${member.full_name}`,
+        reactivate_member: settleLossReactivate,
+      });
 
-      if (payErr) throw payErr;
-
-      const remainingLoss = Math.max(0, (member.loss_amount || 0) - paidAmt);
-      const memberPayload: any = {
-        loss_amount: remainingLoss,
-        left_with_dues: remainingLoss > 0,
-        payment_status: remainingLoss > 0 ? 'LOSS' : 'PAID',
-        updated_at: new Date().toISOString()
-      };
-
-      if (settleLossReactivate) {
-        memberPayload.is_active = true;
-        memberPayload.status = 'ACTIVE';
-        memberPayload.left_at = null;
-        memberPayload.left_reason = null;
-        memberPayload.left_with_dues = false;
-        memberPayload.loss_amount = 0;
-      }
-
-      const { error: memberErr } = await supabase
-        .from('members')
-        .update(memberPayload)
-        .eq('id', member.id);
-
-      if (memberErr) throw memberErr;
-
-      await logActivity(
-        activeBranch,
-        "payment_recorded",
-        `Recorded Loss Payment clearance of ₹${paidAmt} (${settleLossPaymentMode}) for left member ${member.full_name} (${member.permanent_id}). Remaining Loss: ₹${remainingLoss}${settleLossReactivate ? ' (Student Reactivated)' : ''}`
-      );
-
-      const updatedObj = { ...member, ...memberPayload };
-      setMembers(prev => prev.map(m => m.id === member.id ? updatedObj : m));
-      setSelectedMember(updatedObj);
-
-      const { data: pData } = await supabase.from('payments').select('*').eq('member_id', member.id).order('paid_at', { ascending: false });
-      if (pData) setMemberPayments(pData);
-
+      const updatedReqs = await fetchMemberApprovalRequests(member.id);
+      setMemberApprovals(updatedReqs);
       setIsSettlingLoss(false);
-      alert(`Success! Loss payment of ₹${paidAmt.toLocaleString('en-IN')} recorded for ${member.full_name}.`);
+      alert(`Submitted! Loss payment of ₹${paidAmt.toLocaleString('en-IN')} for ${member.full_name} has been sent for Admin Approval.`);
     } catch (err: any) {
-      alert("Failed to settle loss payment: " + (err.message || err));
+      alert("Failed to submit loss payment for approval: " + (err.message || err));
     } finally {
       setIsActionLoading(false);
     }
@@ -854,11 +802,10 @@ export default function MembersPage() {
     }
   };
   
-  const [role, setRole] = useState<string | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
   useEffect(() => {
-    setRole(localStorage.getItem("krishna_role"));
+    setIsAdmin(isCurrentUserAdmin());
   }, []);
-  const isAdmin = role === "admin";
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -1228,7 +1175,81 @@ export default function MembersPage() {
                         </span>
                       );
                     })()}
+
+                    {/* 4. Payment Approval Status Badge */}
+                    {(() => {
+                      const latestApproval = memberApprovals[0];
+                      if (!latestApproval) return null;
+                      if (latestApproval.approval_status === 'pending') {
+                        return (
+                          <span
+                            title={`₹${latestApproval.amount} (${latestApproval.payment_mode}) awaiting Admin approval`}
+                            className="px-2 py-0.5 rounded-md border bg-amber-100 border-amber-300 text-amber-900 text-[10px] font-bold flex items-center gap-1"
+                          >
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                            Approval: Pending (₹{latestApproval.amount})
+                          </span>
+                        );
+                      }
+                      if (latestApproval.approval_status === 'rejected') {
+                        return (
+                          <span
+                            title={latestApproval.rejection_reason || 'Payment rejected by Admin'}
+                            className="px-2 py-0.5 rounded-md border bg-red-100 border-red-300 text-red-900 text-[10px] font-bold flex items-center gap-1"
+                          >
+                            <span className="material-symbols-outlined text-[11px]">cancel</span>
+                            Approval: Rejected (₹{latestApproval.amount})
+                          </span>
+                        );
+                      }
+                      return (
+                        <span className="px-2 py-0.5 rounded-md border bg-emerald-100 border-emerald-300 text-emerald-900 text-[10px] font-bold flex items-center gap-1">
+                          <span className="material-symbols-outlined text-[11px]">verified</span>
+                          Approval: Approved
+                        </span>
+                      );
+                    })()}
                   </div>
+
+                  {/* Compact Pending/Rejected Payment Approval Banner */}
+                  {memberApprovals[0] && memberApprovals[0].approval_status !== 'approved' && (
+                    <div
+                      className={`mt-2.5 px-3 py-2 rounded-xl border text-[11px] flex items-center justify-between gap-2 ${
+                        memberApprovals[0].approval_status === 'pending'
+                          ? 'bg-amber-50 border-amber-200 text-amber-900'
+                          : 'bg-red-50 border-red-200 text-red-900'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <span className="material-symbols-outlined text-sm">
+                          {memberApprovals[0].approval_status === 'pending' ? 'pending_actions' : 'error'}
+                        </span>
+                        <span>
+                          {memberApprovals[0].approval_status === 'pending' ? (
+                            <>
+                              <strong>Pending Approval:</strong> ₹{memberApprovals[0].amount.toLocaleString('en-IN')} ({memberApprovals[0].payment_mode}) submitted on {formatDate(memberApprovals[0].submitted_at)}
+                            </>
+                          ) : (
+                            <>
+                              <strong>Payment Rejected:</strong> ₹{memberApprovals[0].amount.toLocaleString('en-IN')}
+                              {memberApprovals[0].rejection_reason ? ` — ${memberApprovals[0].rejection_reason}` : ''}
+                            </>
+                          )}
+                        </span>
+                      </div>
+                      {isAdmin && (
+                        <button
+                          onClick={() => {
+                            setSelectedMember(null);
+                            router.push('/dashboard/payment-approvals');
+                          }}
+                          className="shrink-0 text-[10px] font-black underline hover:opacity-80"
+                        >
+                          Review
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {isEditingProfile ? (
                     <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 text-sm bg-white/[0.01] p-4 rounded-2xl border border-white/[0.04]">
                       <div className="space-y-1">
@@ -1761,10 +1782,12 @@ export default function MembersPage() {
                 </>
               ) : !isRenewingInline && !isMarkingLeft && !isSettlingLoss ? (
                 <>
-                  <button disabled={isActionLoading} onClick={() => handleDelete(selectedMember.id)} className="col-span-1 btn-danger px-2 sm:px-4 py-2 disabled:opacity-50 flex justify-center items-center gap-1 text-[11px] sm:text-xs font-bold">
-                    <span className="material-symbols-outlined text-sm sm:text-base">delete</span>
-                    Delete
-                  </button>
+                  {isAdmin && (
+                    <button disabled={isActionLoading} onClick={() => handleDelete(selectedMember.id)} className="col-span-1 btn-danger px-2 sm:px-4 py-2 disabled:opacity-50 flex justify-center items-center gap-1 text-[11px] sm:text-xs font-bold">
+                      <span className="material-symbols-outlined text-sm sm:text-base">delete</span>
+                      Delete
+                    </button>
+                  )}
                   <button disabled={isActionLoading} onClick={() => handleToggleStatus(selectedMember)} className="col-span-1 btn-ghost px-2 sm:px-4 py-2 disabled:opacity-50 text-[#1e40af] border border-[#1e40af]/30 hover:bg-[#1e40af]/5 text-[11px] sm:text-xs font-bold flex justify-center items-center gap-1">
                     <span className="material-symbols-outlined text-sm sm:text-base">{selectedMember.is_active ? 'toggle_off' : 'toggle_on'}</span>
                     {selectedMember.is_active ? 'Deactivate' : 'Activate'}
