@@ -38,6 +38,10 @@ export interface PaymentApprovalRequest {
   // Loss settlement details
   reactivate_member?: boolean;
 
+  // Previous subscription snapshot (before this payment)
+  previous_joining_date?: string | null;
+  previous_expiry_date?: string | null;
+
   // Snapshot / Metadata
   submitted_by: string;
   submitted_by_role: string;
@@ -90,9 +94,41 @@ export async function createPaymentApprovalRequest(
   const { role, label } = getCurrentOperatorInfo(input.branch);
   const id = generateRequestId();
 
+  // Capture student's previous joining/renewal & expiry dates before this payment is applied
+  let prevJoiningDate: string | null = input.previous_joining_date ?? null;
+  let prevExpiryDate: string | null = input.previous_expiry_date ?? null;
+  if (!prevJoiningDate && !prevExpiryDate && input.member_id) {
+    try {
+      const [{ data: memSnap }, { data: recentPays }] = await Promise.all([
+        supabase
+          .from("members")
+          .select("joining_date, subscription_end_date, created_at")
+          .eq("id", input.member_id)
+          .maybeSingle(),
+        supabase
+          .from("payments")
+          .select("paid_at, notes")
+          .eq("member_id", input.member_id)
+          .order("paid_at", { ascending: false })
+          .limit(5),
+      ]);
+      if (memSnap) {
+        const lastSubPay = (recentPays || []).find((p: any) => /Joining:|Expiry:/i.test(p.notes || "")) || (recentPays || [])[0];
+        const joinMatch = lastSubPay?.notes?.match(/Joining:\s*([0-9\/\-]+)/i);
+        const expMatch = lastSubPay?.notes?.match(/Expiry:\s*([0-9\/\-]+)/i);
+        prevJoiningDate = joinMatch?.[1] || memSnap.joining_date || lastSubPay?.paid_at || memSnap.created_at || null;
+        prevExpiryDate = memSnap.subscription_end_date || expMatch?.[1] || null;
+      }
+    } catch {
+      // Non-blocking snapshot lookup
+    }
+  }
+
   const requestObj: PaymentApprovalRequest = {
     ...input,
     id,
+    previous_joining_date: prevJoiningDate,
+    previous_expiry_date: prevExpiryDate,
     submitted_by: label,
     submitted_by_role: role,
     submitted_at: new Date().toISOString(),
